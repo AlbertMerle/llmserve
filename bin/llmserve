@@ -1,0 +1,1103 @@
+#!/usr/bin/env bash
+# llmserve — interactive llama-server control (SSH-friendly, hardened)
+set -euo pipefail
+
+# Resolve symlinks so ~/.local/bin/llmserve still finds the repo root.
+_src="${BASH_SOURCE[0]}"
+_seen=0
+while [[ -L "$_src" ]]; do
+  _seen=$((_seen + 1))
+  (( _seen > 40 )) && { printf 'llmserve: symlink loop resolving script path\n' >&2; exit 1; }
+  _dir="$(cd "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" == /* ]] || _src="$_dir/$_src"
+done
+ROOT="$(cd "$(dirname "$_src")/.." && pwd)"
+unset _src _dir _seen
+export LLMSERVE_ROOT="$ROOT"
+# shellcheck source=/dev/null
+source "$ROOT/lib/common.sh"
+
+# Double Ctrl+C tracking (menu idle)
+_LAST_INT=0
+_GOT_INT=0
+# Set when this CLI session started the server — cleanup on HUP/EXIT.
+_CLI_OWNED=0
+_TAIL_PID=""
+_STOPPING=0
+
+usage() {
+  cat <<EOF
+llmserve — interactive local llama-server control
+
+Usage:
+  llmserve                 Open the interactive CLI (default)
+  llmserve on  [model]     Start in background (survives SSH logout)
+  llmserve off             Stop llama-server and free RAM/VRAM
+  llmserve status          Show ON/OFF + health (model + voice)
+  llmserve models          List GGUFs in models/
+  llmserve doctor          Check dependencies
+  llmserve opencode        Refresh OpenCode config / launch
+  llmserve url             Print endpoints (model + voice)
+  llmserve mon             Live CPU/GPU monitor (power, temp, DRAM/VRAM)
+  llmserve com [cpu|gpu]   Compute mode: CPU+DRAM or GPU+VRAM
+  llmserve llama [path|auto]  Show or switch llama-server binary
+  llmserve voice on|off    Start/stop Whisper (:8081) + Piper (:8082)
+  llmserve voice           Show voice status
+  llmserve help            This help
+
+Interactive CLI:
+  Pick a model → watch live console → Ctrl+C stops the server
+  At the menu, Ctrl+C twice (within 2s) exits
+  SSH disconnect while in the CLI also stops a CLI-started server
+  (use 'llmserve on' if you want it to keep running after logout)
+  Voice is ALWAYS OFF at start — never auto-starts with the menu or LLM.
+  Enable only with /voice on (or: llmserve voice on). Independent of LLM.
+  /voice off hard-kills Whisper+Piper and frees :8081/:8082 (LLM untouched).
+  /com cpu|gpu switches device; if the server is ON → Restart Required
+
+Drop GGUFs into: $MODELS_DIR
+Voice packages:   ./install.sh   (curl Whisper + Piper into vendor/)
+EOF
+}
+
+# ---------- discovery ----------
+
+scan_models() {
+  MODEL_ALIASES=()
+  MODEL_PATHS=()
+  local line alias path args f stem
+  declare -A seen=()
+
+  mkdir -p "$MODELS_DIR"
+
+  if [[ -f "$MODELS_CONF" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+      IFS='|' read -r alias path args <<<"$line"
+      alias="$(trim "$alias")"
+      path="$(trim "$path")"
+      [[ -n "$alias" && -n "$path" ]] || continue
+      if [[ "$path" = /* ]]; then
+        f="$path"
+      else
+        [[ "$path" != *"/"* && "$path" != *".."* ]] || continue
+        f="$MODELS_DIR/$path"
+      fi
+      usable_model_file "$f" || continue
+      MODEL_ALIASES+=("$alias")
+      MODEL_PATHS+=("$f")
+      seen["$alias"]=1
+      seen["$(basename "$f" .gguf)"]=1
+    done <"$MODELS_CONF"
+  fi
+
+  shopt -s nullglob
+  # Sort for stable numbering across runs (LC_ALL=C for byte order).
+  local -a files=()
+  for f in "$MODELS_DIR"/*.gguf; do
+    usable_model_file "$f" || continue
+    files+=("$f")
+  done
+  if (( ${#files[@]} > 0 )); then
+    mapfile -d '' -t files < <(printf '%s\0' "${files[@]}" | LC_ALL=C sort -z)
+  fi
+  for f in "${files[@]+"${files[@]}"}"; do
+    stem="$(basename "$f" .gguf)"
+    if [[ -z "${seen[$stem]:-}" ]]; then
+      MODEL_ALIASES+=("$stem")
+      MODEL_PATHS+=("$f")
+    fi
+  done
+  shopt -u nullglob
+}
+
+print_model_list() {
+  local i
+  scan_models
+  if (( ${#MODEL_ALIASES[@]} == 0 )); then
+    echo "  (no usable .gguf files in $MODELS_DIR)"
+    echo "  Drop models there, then press Enter to refresh."
+    return 1
+  fi
+  for i in "${!MODEL_ALIASES[@]}"; do
+    printf '  %2d) %s\n' "$((i + 1))" "${MODEL_ALIASES[$i]}"
+    printf '      %s\n' "${MODEL_PATHS[$i]}"
+  done
+  return 0
+}
+
+# ---------- locks / lifecycle ----------
+
+_lock_acquire() {
+  exec 9>"$LOCK_FILE"
+  if have flock; then
+    flock -w 30 9 || { warn "could not acquire lock"; return 1; }
+  fi
+  return 0
+}
+
+_lock_release() {
+  exec 9>&- 2>/dev/null || true
+}
+
+# Collect pid + descendants (Linux /proc). Prints pids, one per line.
+_llama_pid_tree() {
+  local root="$1" p ppid
+  [[ "$root" =~ ^[0-9]+$ ]] || return 0
+  printf '%s\n' "$root"
+  shopt -s nullglob
+  for p in /proc/[0-9]*; do
+    ppid="$(awk '/^PPid:/{print $2; exit}' "$p/status" 2>/dev/null || true)"
+    if [[ "$ppid" == "$root" ]]; then
+      _llama_pid_tree "${p##*/}"
+    fi
+  done
+  shopt -u nullglob
+}
+
+# SIGKILL one pid, its process group, and every descendant we can see.
+_kill_pid_tree_hard() {
+  local pid="$1" p
+  local -a tree=()
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  mapfile -t tree < <(_llama_pid_tree "$pid" | sort -u)
+  kill -KILL -- "-$pid" 2>/dev/null || true
+  kill -KILL -- "$pid" 2>/dev/null || true
+  for p in "${tree[@]+"${tree[@]}"}"; do
+    kill -KILL -- "$p" 2>/dev/null || true
+  done
+}
+
+# True if /proc/$pid/cmdline looks like our llama-server on $PORT.
+_is_our_llama_pid() {
+  local pid="$1" cmd
+  [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]] || return 1
+  cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline")"
+  pid_is_llama "$pid" || return 1
+  # Match --port N / --port=N / bare PORT token from our launch args.
+  [[ "$cmd" =~ --port(=|[[:space:]]+)$PORT([[:space:]]|$) || "$cmd" =~ [[:space:]]$PORT([[:space:]]|$) ]]
+}
+
+# Every live pid that looks like llama-server serving our PORT (pidfile optional).
+_find_our_llama_pids() {
+  local p
+  shopt -s nullglob
+  for p in /proc/[0-9]*; do
+    _is_our_llama_pid "${p##*/}" && printf '%s\n' "${p##*/}"
+  done
+  shopt -u nullglob
+}
+
+# PIDs with a listening TCP socket on PORT (ss/fuser when available).
+_pids_listening_on_port() {
+  local port="$1" line pid
+  if have ss; then
+    while IFS= read -r line; do
+      # ss -ltnp: users:(("name",pid=123,fd=4))
+      while [[ "$line" =~ pid=([0-9]+) ]]; do
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        line="${line#*pid=${BASH_REMATCH[1]}}"
+      done
+    done < <(ss -ltnp 2>/dev/null | grep -E ":${port}\\b" || true)
+  fi
+  if have fuser; then
+    # fuser prints "8080/tcp: 123 456"
+    for pid in $(fuser "${port}/tcp" 2>/dev/null || true); do
+      [[ "$pid" =~ ^[0-9]+$ ]] && printf '%s\n' "$pid"
+    done
+  fi
+}
+
+# Wait until nothing accepts connections on HOST:PORT.
+_wait_llama_port_free() {
+  local waited=0
+  while (( waited < 25 )); do
+    port_in_use || return 0
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  warn "port $PORT still busy after stop"
+  return 1
+}
+
+# HARD kill: SIGKILL tracked pid + tree + any llama-server still on our port.
+# Always clears the pidfile. Safe to call when already OFF / no pidfile.
+kill_llama_hard() {
+  local pid="${1:-}" p waited=0 any=0
+  local -a targets=()
+
+  if [[ -z "$pid" ]]; then
+    pid="$(current_pid 2>/dev/null || true)"
+  fi
+
+  if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]]; then
+    targets+=("$pid")
+  fi
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    targets+=("$p")
+  done < <(_find_our_llama_pids | sort -u)
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    # Only claim listeners that are llama-server (or orphaned children of one).
+    if _is_our_llama_pid "$p" || pid_is_llama "$p"; then
+      targets+=("$p")
+    fi
+  done < <(_pids_listening_on_port "$PORT" | sort -u)
+
+  if (( ${#targets[@]} > 0 )); then
+    mapfile -t targets < <(printf '%s\n' "${targets[@]}" | sort -u)
+    info "HARD STOP — killing llama-server (${#targets[@]} pid(s)) and children"
+    for p in "${targets[@]}"; do
+      _kill_pid_tree_hard "$p"
+      any=1
+    done
+  fi
+
+  # Re-sweep a few times in case children respawn / race
+  while (( waited < 10 )); do
+    mapfile -t targets < <({
+      _find_our_llama_pids
+      _pids_listening_on_port "$PORT"
+    } | sort -u)
+    # Filter listeners to llama-related only
+    local -a still=()
+    for p in "${targets[@]+"${targets[@]}"}"; do
+      [[ -n "$p" ]] || continue
+      if _is_our_llama_pid "$p" || pid_is_llama "$p"; then
+        still+=("$p")
+      fi
+    done
+    (( ${#still[@]} > 0 )) || break
+    for p in "${still[@]}"; do
+      warn "sweeping leftover llama-server pid $p"
+      _kill_pid_tree_hard "$p"
+      any=1
+    done
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+
+  clear_pid
+  _CLI_OWNED=0
+  _wait_llama_port_free || true
+
+  if (( any )); then
+    if port_in_use || _find_our_llama_pids | grep -q .; then
+      warn "something may still be bound to port $PORT — check: ss -ltnp | grep $PORT"
+      return 1
+    fi
+    info "OFF — llama-server dead, model memory freed"
+  fi
+  return 0
+}
+
+stop_server() {
+  local pid
+
+  if (( _STOPPING )); then
+    return 0
+  fi
+  _STOPPING=1
+
+  pid="$(current_pid 2>/dev/null || true)"
+  _lock_acquire || true
+  # Always run full hard-stop + port sweep (even with no pidfile).
+  kill_llama_hard "$pid"
+  # Drop stale lock file contents are fine; releasing fd is enough.
+  _lock_release
+  _STOPPING=0
+}
+
+# Cleanup for interactive session only (not for `llmserve on` daemon mode).
+_cli_cleanup() {
+  trap - EXIT HUP TERM
+  if [[ -n "${_TAIL_PID:-}" ]]; then
+    kill -KILL "$_TAIL_PID" 2>/dev/null || true
+    _TAIL_PID=""
+  fi
+  if (( _CLI_OWNED )); then
+    info "session ending — stopping CLI-owned server"
+    stop_server
+  fi
+}
+
+_monitor_int() {
+  echo
+  info "Ctrl+C — HARD killing llama-server now…"
+  [[ -n "${_TAIL_PID:-}" ]] && kill -KILL "$_TAIL_PID" 2>/dev/null || true
+  _TAIL_PID=""
+  # Always hard-kill from pidfile even if is_running momentarily races
+  stop_server
+}
+
+_menu_int() {
+  local now
+  now="$(date +%s)"
+  _GOT_INT=1
+  if (( now - _LAST_INT <= 2 )); then
+    echo
+    info "exiting"
+    if (( _CLI_OWNED )) && is_running; then
+      stop_server
+    fi
+    exit 0
+  fi
+  _LAST_INT=$now
+  echo
+  echo "  Ctrl+C again to quit  (or type q)"
+}
+
+# read(1) returns non-zero on both EOF and SIGINT — distinguish them.
+_menu_read() {
+  local _prompt="$1"
+  local _dest="$2"
+  local _rc
+  _GOT_INT=0
+  printf '%s' "$_prompt"
+  set +e
+  read -r "$_dest"
+  _rc=$?
+  set -e
+  if (( _rc == 0 )); then
+    return 0
+  fi
+  if (( _GOT_INT )); then
+    return 2   # interrupted — caller should continue loop
+  fi
+  return 1     # EOF — caller should quit
+}
+
+# Follow log until pid exits. Works with GNU tail --pid; falls back otherwise.
+_follow_log() {
+  local pid="$1"
+  if tail --help 2>&1 | grep -q -- '--pid'; then
+    tail -n +1 -f "$LOG_FILE" --pid="$pid" &
+    _TAIL_PID=$!
+    wait "$_TAIL_PID" 2>/dev/null || true
+    _TAIL_PID=""
+    return 0
+  fi
+  # Portable fallback: tail -f until process dies
+  tail -n +1 -f "$LOG_FILE" &
+  _TAIL_PID=$!
+  while kill -0 "$pid" 2>/dev/null && kill -0 "$_TAIL_PID" 2>/dev/null; do
+    sleep 0.5
+  done
+  kill "$_TAIL_PID" 2>/dev/null || true
+  wait "$_TAIL_PID" 2>/dev/null || true
+  _TAIL_PID=""
+}
+
+# Start server + stream logs. Returns 0 normally; never aborts the CLI via die.
+run_model_monitor() {
+  local want="$1" alias path extra pid
+  local -a args=()
+
+  if ! llama_available; then
+    warn "llama.cpp not found ($(llama_cmd_display)) — run ./install.sh"
+    return 1
+  fi
+
+  if is_running; then
+    info "stopping current server before switch…"
+    stop_server
+  elif port_in_use; then
+    warn "port $HOST:$PORT is already in use by something else"
+    warn "change PORT in config.env or stop the other process"
+    return 1
+  fi
+
+  if ! resolve_model "$want"; then
+    return 1
+  fi
+  alias="$RESOLVED_ALIAS"
+  path="$RESOLVED_PATH"
+  extra="$RESOLVED_EXTRA"
+
+  if [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" && "$HOST" != "::1" ]]; then
+    warn "HOST=$HOST is not loopback — ensure firewall + API key are intentional"
+  fi
+
+  printf '%s\n' "$alias" | atomic_write "$MODEL_FILE"
+  chmod 600 "$MODEL_FILE" 2>/dev/null || true
+
+  while IFS= read -r -d '' item; do
+    args+=("$item")
+  done < <(build_server_args "$alias" "$path" "$extra")
+
+  write_opencode_config "$alias" >/dev/null || true
+  rotate_log_if_needed
+  : >"$LOG_FILE"
+  chmod 600 "$LOG_FILE" 2>/dev/null || true
+
+  echo
+  echo "────────────────────────────────────────────────────────"
+  echo "  model:  $alias"
+  echo "  file:   $path"
+  echo "  bind:   $(base_url)"
+  echo "  v1:     $(v1_url)"
+  echo "  api:    $(api_key_preview)"
+  echo "  com:    $(compute_mode_display)"
+  echo
+  echo "  Live console below.  Ctrl+C = HARD kill llama-server → back to menu"
+  echo "────────────────────────────────────────────────────────"
+  echo
+
+  if ! _lock_acquire; then
+    return 1
+  fi
+  if is_running; then
+    _lock_release
+    warn "server became ON while starting; aborting"
+    return 1
+  fi
+  if port_in_use; then
+    _lock_release
+    warn "port became busy; aborting"
+    return 1
+  fi
+
+  # setsid ⇒ own process group so Ctrl+C can SIGKILL the whole tree via -pid.
+  # Close lock fd in child (9>&-) so it cannot hold the flock.
+  if have setsid; then
+    setsid "${LLAMA_CMD[@]}" "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null 9>&- &
+  else
+    nohup "${LLAMA_CMD[@]}" "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null 9>&- &
+  fi
+  pid=$!
+  write_pid "$pid"
+  disown "$pid" 2>/dev/null || true
+  _lock_release
+  _CLI_OWNED=1
+
+  # Brief settle; if process dies immediately, show log and return.
+  sleep 0.3
+  if ! kill -0 "$pid" 2>/dev/null; then
+    clear_pid
+    _CLI_OWNED=0
+    warn "llama-server exited immediately — last log lines:"
+    tail -n 40 "$LOG_FILE" 2>/dev/null || true
+    return 1
+  fi
+
+  trap '_monitor_int' INT
+  _follow_log "$pid"
+  trap '_menu_int' INT
+
+  if is_running; then
+    stop_server
+  else
+    clear_pid
+    _CLI_OWNED=0
+    echo
+    info "server exited"
+  fi
+  echo
+  return 0
+}
+
+# ---------- interactive CLI ----------
+
+cmd_cli() {
+  local choice idx alias _rc
+  mkdir -p "$MODELS_DIR"
+
+  trap '_cli_cleanup' EXIT HUP TERM
+  trap '_menu_int' INT
+
+  # Voice never auto-starts with the menu or with an LLM. Default = OFF.
+  # Only /voice on (or llmserve voice on) starts Whisper/Piper.
+
+  clear 2>/dev/null || true
+  echo "llmserve  ·  models: $MODELS_DIR"
+  echo "Ctrl+C twice to quit · while serving, Ctrl+C HARD-kills llama-server"
+  echo "Voice stays OFF unless you run /voice on  (separate from the LLM)"
+  echo
+
+  while true; do
+    echo
+    if is_running; then
+      echo "State: ON  (pid $(current_pid))  model=$(trim "$(tr -d '\n\r' <"$MODEL_FILE" 2>/dev/null || true)")"
+      echo "       $(base_url)  — type s to stop, or pick a number to switch"
+    else
+      echo "State: OFF"
+      # Reap stale pid files
+      [[ -f "$PID_FILE" ]] && clear_pid
+    fi
+    echo
+    echo "Models:"
+    if ! print_model_list; then
+      echo
+      set +e
+      _menu_read '  [Enter]=refresh  q=quit > ' choice
+      _rc=$?
+      set -e
+      case $_rc in
+        1) break ;;
+        2) continue ;;
+      esac
+      [[ "$choice" == "q" || "$choice" == "Q" ]] && break
+      continue
+    fi
+    echo
+    echo "  api key:  $(api_key_display)   (blank \"\" = no auth)"
+    echo "  compute:  $(compute_mode_display)   (/com cpu|gpu)"
+    if voice_running; then
+      echo "  voice:    ON   whisper :$WHISPER_PORT  piper :$PIPER_PORT"
+    elif voice_any_running; then
+      echo "  voice:    PARTIAL  (one of whisper/piper still up — /voice off to clear)"
+    else
+      echo "  voice:    OFF  (never auto-starts — /voice on to enable)"
+    fi
+    echo
+    echo "  # = run that model (live console)"
+    echo "  /api \"\"            set/clear API key (quotes show where to type)"
+    echo "  /api \"my-secret\"   example with a key"
+    echo "  /com cpu|gpu       CPU+DRAM or GPU+VRAM (Restart Required if ON)"
+    echo "  /com               show compute mode"
+    echo "  /voice on|off      start/stop Whisper (:$WHISPER_PORT) + Piper (:$PIPER_PORT)"
+    echo "  /voice             show voice status (independent of LLM)"
+    echo "  m = live monitor (power / temp / DRAM|VRAM)"
+    echo "  s = stop llama-server"
+    echo "  r = refresh list"
+    echo "  u = show URL / auth"
+    echo "  o = write OpenCode config"
+    echo "  q = quit"
+    echo
+    set +e
+    _menu_read '> ' choice
+    _rc=$?
+    set -e
+    case $_rc in
+      1) break ;;
+      2) continue ;;
+    esac
+    choice="$(trim "$choice")"
+
+    case "$choice" in
+      ""|r|R) continue ;;
+      q|Q)
+        if is_running; then
+          stop_server
+        fi
+        info "bye"
+        break
+        ;;
+      s|S) stop_server ;;
+      m|M|/mon|/monitor) cmd_monitor ;;
+      u|U) cmd_url ;;
+      o|O)
+        if [[ -f "$MODEL_FILE" ]]; then
+          write_opencode_config "$(trim "$(tr -d '\n\r' <"$MODEL_FILE")")" || true
+        else
+          warn "select a model first"
+        fi
+        ;;
+      /api|/api\ *)
+        cmd_api_slash "$choice"
+        ;;
+      /com|/com\ *)
+        cmd_com_slash "$choice"
+        ;;
+      /voice|/voice\ *)
+        cmd_voice_slash "$choice"
+        ;;
+      *)
+        if [[ "$choice" =~ ^[0-9]+$ ]]; then
+          scan_models
+          idx=$((choice - 1))
+          if (( idx < 0 || idx >= ${#MODEL_ALIASES[@]} )); then
+            warn "invalid choice"
+            continue
+          fi
+          alias="${MODEL_ALIASES[$idx]}"
+          set +e
+          run_model_monitor "$alias"
+          set -e
+          trap '_menu_int' INT
+        else
+          warn "unknown input: $choice"
+        fi
+        ;;
+    esac
+  done
+}
+
+# /com                → show compute mode
+# /com cpu            → force CPU + DRAM (--n-gpu-layers 0)
+# /com gpu            → GPU + VRAM (N_GPU_LAYERS from config.env)
+cmd_com_slash() {
+  local line="$1" arg
+  arg="$(trim "${line#/com}")"
+  arg="$(trim "$arg")"
+  case "$arg" in
+    ""|status|st|show)
+      echo "Compute: $(compute_mode_display)"
+      echo
+      echo "  /com cpu    CPU inference — weights in DRAM (n-gpu-layers 0)"
+      echo "  /com gpu    GPU inference — weights in VRAM (n-gpu-layers from config)"
+      if is_running; then
+        echo
+        echo "  Server is ON — changing mode requires a restart."
+      fi
+      ;;
+    cpu|CPU)
+      set_compute_mode cpu
+      ;;
+    gpu|GPU|cuda|Vulkan|vulkan)
+      set_compute_mode gpu
+      ;;
+    *)
+      warn "usage: /com [cpu|gpu]"
+      ;;
+  esac
+}
+
+cmd_com() {
+  local sub="${1:-}"
+  case "$sub" in
+    ""|status|st) cmd_com_slash "/com" ;;
+    cpu|gpu)      set_compute_mode "$sub" ;;
+    *) die "usage: llmserve com [cpu|gpu]" ;;
+  esac
+}
+
+# Live hardware monitor (streams to terminal). Focus follows /com mode.
+cmd_monitor() {
+  local focus interval="${1:-}"
+  focus="$(compute_mode)"
+  [[ -f "$MONITOR_PY" ]] || die "missing $MONITOR_PY"
+  have python3 || die "python3 required for monitor"
+  if [[ -n "$interval" && "$interval" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+    python3 "$MONITOR_PY" --focus "$focus" --watch "$interval"
+  else
+    python3 "$MONITOR_PY" --focus "$focus" --watch 1
+  fi
+}
+
+# /voice              → show status
+# /voice on           → start Whisper + Piper (background; only explicit path that starts voice)
+# /voice off          → HARD stop both + free ports (does not touch LLM)
+cmd_voice_slash() {
+  local line="$1" arg
+  arg="$(trim "${line#/voice}")"
+  arg="$(trim "$arg")"
+  case "$arg" in
+    ""|status|st)
+      if voice_running; then
+        echo "Voice: ON  (STT :$WHISPER_PORT  TTS :$PIPER_PORT)"
+      elif voice_any_running; then
+        echo "Voice: PARTIAL  — run /voice off to fully shut down"
+      else
+        echo "Voice: OFF  (default; does not start with LLM or menu)"
+      fi
+      voice_status_lines
+      echo
+      echo "  /voice on     start Whisper STT (:$WHISPER_PORT) + Piper TTS (:$PIPER_PORT)"
+      echo "  /voice off    HARD stop both and close those ports (LLM untouched)"
+      echo "  Note: voice and LLM are separate — s / llmserve off does not stop voice"
+      if ! voice_installed; then
+        echo
+        echo "  Not installed yet. On the server run:  ./install.sh"
+      fi
+      ;;
+    on|start|1|enable)
+      start_voice
+      ;;
+    off|stop|0|disable)
+      stop_voice
+      ;;
+    *)
+      warn "usage: /voice [on|off]"
+      ;;
+  esac
+}
+
+cmd_voice() {
+  local sub="${1:-}"
+  case "$sub" in
+    ""|status|st) cmd_voice_slash "/voice" ;;
+    on|start)     start_voice ;;
+    off|stop)     stop_voice ;;
+    *) die "usage: llmserve voice [on|off|status]" ;;
+  esac
+}
+
+# /api                → show current
+# /api ""             → clear (no auth)
+# /api "secret"       → set key (real Bearer token for llama-server)
+cmd_api_slash() {
+  local line="$1" arg
+  arg="$(trim "${line#/api}")"
+
+  if [[ -z "$arg" ]]; then
+    echo "Current API key: $(api_key_display)"
+    if auth_enabled; then
+      echo "Auth: ON — clients must send:  Authorization: Bearer <key>"
+    else
+      echo "Auth: OFF — no API key needed"
+    fi
+    echo
+    echo "Change it:"
+    echo "  /api \"\""
+    echo "  /api \"your-secret-here\""
+    return 0
+  fi
+
+  # Strip surrounding quotes: "key" or 'key'
+  if [[ "$arg" =~ ^\"(.*)\"$ ]]; then
+    arg="${BASH_REMATCH[1]}"
+  elif [[ "$arg" =~ ^\'(.*)\'$ ]]; then
+    arg="${BASH_REMATCH[1]}"
+  fi
+
+  set_api_key "$arg" || return 1
+
+  # Refresh OpenCode config so clients pick up the new key/clear
+  if [[ -f "$MODEL_FILE" ]]; then
+    write_opencode_config "$(trim "$(tr -d '\n\r' <"$MODEL_FILE")")" >/dev/null || true
+  fi
+
+  if is_running; then
+    warn "server is ON — restart it for the new key to take effect"
+    warn "press Ctrl+C if watching logs, then pick the model again (or: s then #)"
+  fi
+}
+
+# ---------- scripting commands ----------
+
+cmd_doctor() {
+  local ok=1 n
+  echo "llmserve doctor"
+  echo "  root:         $ROOT"
+  echo "  models dir:   $MODELS_DIR"
+  echo "  host:port:    $HOST:$PORT"
+  echo "  bash:         $BASH_VERSION"
+  echo
+  if llama_available; then
+    echo "  [ok] llama.cpp ($(llama_cmd_display))"
+    resolve_llama_cmd
+    if [[ -x "${LLAMA_CMD[0]}" ]] || have "${LLAMA_CMD[0]}"; then
+      local dev_out dev_bin
+      dev_bin="${LLAMA_CMD[0]}"
+      [[ -x "$dev_bin" ]] || dev_bin="$(command -v "$dev_bin" 2>/dev/null || true)"
+      if [[ -n "$dev_bin" ]]; then
+        dev_out="$("$dev_bin" --list-devices 2>/dev/null || true)"
+        if printf '%s\n' "$dev_out" | grep -qE '^[[:space:]]+(CUDA|Vulkan|SYCL|Metal|ROCm|GPU)'; then
+          while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]+(CUDA|Vulkan|SYCL|Metal|ROCm|GPU) ]] || continue
+            echo "  [ok] $(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
+          done <<<"$dev_out"
+        else
+          echo "  [!!] no GPU backend (rebuild with Vulkan: lib/build-llama-vulkan.sh)"; ok=0
+        fi
+      fi
+    fi
+  else
+    echo "  [!!] llama.cpp missing — run ./install.sh"; ok=0
+  fi
+  have curl && echo "  [ok] curl" || { echo "  [!!] curl"; ok=0; }
+  have python3 && echo "  [ok] python3" || echo "  [warn] python3 missing (OpenCode config / arg parsing / piper HTTP)"
+  have flock && echo "  [ok] flock" || echo "  [warn] flock missing"
+  have opencode && echo "  [ok] opencode" || echo "  [warn] opencode optional"
+  if [[ -d "$MODELS_DIR" ]]; then
+    n=0
+    shopt -s nullglob
+    local f
+    for f in "$MODELS_DIR"/*.gguf; do
+      usable_model_file "$f" && n=$((n + 1))
+    done
+    shopt -u nullglob
+    echo "  [ok] models/ ($n usable gguf)"
+  else
+    echo "  [!!] missing $MODELS_DIR"; ok=0
+  fi
+  if [[ "$HOST" == "127.0.0.1" || "$HOST" == "localhost" || "$HOST" == "::1" ]]; then
+    echo "  [ok] loopback bind"
+  else
+    echo "  [warn] HOST=$HOST is not loopback"
+  fi
+  if auth_enabled; then
+    echo "  [ok] API key set $(api_key_preview)"
+  else
+    echo "  [ok] API key blank \"\" (no auth) — set with: /api \"secret\""
+  fi
+  if have ufw && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    if ufw status 2>/dev/null | grep -Eq "^$PORT(/tcp)?[[:space:]]+ALLOW"; then
+      echo "  [ok] ufw allows $PORT/tcp"
+    else
+      echo "  [!!] ufw is active and does NOT allow $PORT/tcp — LAN clients will time out: sudo ufw allow $PORT/tcp  (or ./install.sh)"
+    fi
+  elif have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --list-ports 2>/dev/null | grep -qw "$PORT/tcp" \
+      && echo "  [ok] firewalld allows $PORT/tcp" \
+      || echo "  [!!] firewalld does NOT allow $PORT/tcp: sudo firewall-cmd --permanent --add-port=$PORT/tcp && sudo firewall-cmd --reload"
+  fi
+  if is_running; then
+    ss -ltn 2>/dev/null | grep -q ":$PORT " && echo "  [ok] listening on :$PORT" || echo "  [!!] server ON but not listening on :$PORT"
+  fi
+  echo "  [ok] compute mode: $(compute_mode_display)  (/com cpu|gpu)"
+  [[ -d "$STATE_DIR" && "$(stat -c '%a' "$STATE_DIR" 2>/dev/null || echo 0)" == "700" ]] \
+    && echo "  [ok] state/ mode 700" \
+    || echo "  [warn] state/ should be mode 700"
+  if [[ -f "$MONITOR_PY" ]]; then
+    echo "  [ok] monitor.py  (llmserve mon / menu m)"
+  else
+    echo "  [warn] monitor.py missing"
+  fi
+  if [[ -r /sys/class/powercap/intel-rapl:0/energy_uj ]]; then
+    echo "  [ok] Intel RAPL power readable"
+  elif [[ -e /sys/class/powercap/intel-rapl:0/energy_uj ]]; then
+    echo "  [warn] Intel RAPL power needs read access (sudo chmod -R a+r /sys/class/powercap/intel-rapl*)"
+  fi
+  have nvidia-smi && echo "  [ok] nvidia-smi (GPU VRAM/power/temp)" || true
+
+  echo
+  echo "  voice (default OFF — /voice on):"
+  if [[ -x "$WHISPER_BIN" || -f "$WHISPER_BIN" ]]; then
+    echo "  [ok] whisper-server  → :$WHISPER_PORT"
+  else
+    echo "  [warn] whisper-server missing (run ./install.sh)"
+  fi
+  if usable_model_file "$WHISPER_MODEL"; then
+    echo "  [ok] whisper model   $(basename "$WHISPER_MODEL")"
+  else
+    echo "  [warn] whisper model missing"
+  fi
+  if [[ -x "$PIPER_BIN" || -f "$PIPER_BIN" ]]; then
+    echo "  [ok] piper           → :$PIPER_PORT"
+  else
+    echo "  [warn] piper binary missing (run ./install.sh)"
+  fi
+  if usable_model_file "$PIPER_MODEL"; then
+    echo "  [ok] piper voice     $(basename "$PIPER_MODEL")"
+  else
+    echo "  [warn] piper voice missing"
+  fi
+  if voice_running; then
+    echo "  [ok] voice currently ON"
+  else
+    echo "  [ok] voice currently OFF"
+  fi
+
+  [[ "$ok" -eq 1 ]] || die "doctor found problems"
+  echo "Ready. Run: llmserve"
+}
+
+cmd_status() {
+  echo "llmserve status"
+  echo "  endpoint:  $(base_url)"
+  echo "  models:    $MODELS_DIR"
+  echo "  compute:   $(compute_mode_display)"
+  if [[ -f "$MODEL_FILE" ]]; then
+    echo "  selected:  $(trim "$(tr -d '\n\r' <"$MODEL_FILE")")"
+  else
+    echo "  selected:  (none)"
+  fi
+  if is_running; then
+    echo "  state:     ON  (pid $(current_pid))"
+    if health_ok; then echo "  health:    ok"; else echo "  health:    starting/unhealthy"; fi
+  else
+    echo "  state:     OFF"
+    [[ -f "$PID_FILE" ]] && clear_pid
+  fi
+  echo
+  echo "voice:"
+  voice_status_lines
+  if [[ -f "$MONITOR_PY" ]] && have python3; then
+    echo
+    echo "monitor snapshot:"
+    python3 "$MONITOR_PY" --focus "$(compute_mode)" --text 2>/dev/null || true
+  fi
+}
+
+# One alias per line — consumed by the TUI.
+cmd_model_names() {
+  scan_models
+  printf '%s\n' "${MODEL_ALIASES[@]+"${MODEL_ALIASES[@]}"}"
+}
+
+cmd_models() {
+  echo "Models in $MODELS_DIR:"
+  print_model_list || true
+}
+
+cmd_url() {
+  echo "base:   $(base_url)"
+  echo "v1:     $(v1_url)"
+  echo "health: $(base_url)/health"
+  echo "api:    $(api_key_display)"
+  if auth_enabled; then
+    echo "auth:   Authorization: Bearer \$(cat $API_KEY_FILE)"
+  else
+    echo "auth:   (none — key is blank)"
+  fi
+  echo
+  echo "voice (enable with: /voice on  or  llmserve voice on):"
+  echo "  whisper STT:  $(whisper_url)   POST /inference  (multipart file=@audio.wav)"
+  echo "  piper TTS:    $(piper_url)   POST /  (text body → audio/wav)"
+  echo "                $(piper_url)/v1/audio/speech  JSON {\"input\":\"Hello\"}"
+}
+
+cmd_on() {
+  local want="${1:-}" alias path extra pid waited=0
+  local -a args=()
+
+  llama_available || die "llama.cpp not found — run ./install.sh"
+  have curl || die "curl required"
+  if is_running; then
+    info "already ON (pid $(current_pid))"
+    return 0
+  fi
+  if port_in_use; then
+    die "port $HOST:$PORT already in use"
+  fi
+  resolve_model "$want" || die "could not resolve model"
+  alias="$RESOLVED_ALIAS"; path="$RESOLVED_PATH"; extra="$RESOLVED_EXTRA"
+  printf '%s\n' "$alias" | atomic_write "$MODEL_FILE"
+  while IFS= read -r -d '' item; do args+=("$item"); done < <(build_server_args "$alias" "$path" "$extra")
+  info "starting $alias on $HOST:$PORT (background — survives logout)"
+  rotate_log_if_needed
+  _lock_acquire || die "lock failed"
+  : >"$LOG_FILE"
+  chmod 600 "$LOG_FILE" 2>/dev/null || true
+  if have setsid; then
+    setsid "${LLAMA_CMD[@]}" "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null 9>&- &
+  else
+    nohup "${LLAMA_CMD[@]}" "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null 9>&- &
+  fi
+  pid=$!
+  write_pid "$pid"
+  disown "$pid" 2>/dev/null || true
+  _lock_release
+  # Intentionally NOT _CLI_OWNED — daemon mode survives SSH drop.
+  while (( waited < START_TIMEOUT )); do
+    kill -0 "$pid" 2>/dev/null || { clear_pid; die "exited early — see $LOG_FILE"; }
+    if health_ok; then
+      info "ON — healthy (pid $pid)"
+      write_opencode_config "$alias" || true
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  warn "health check timed out — see $LOG_FILE"
+  return 1
+}
+
+# Stop LLM only — never starts or stops Whisper/Piper.
+cmd_off() {
+  stop_server
+  if voice_any_running; then
+    info "note: voice still ON — stop with: llmserve voice off   (or /voice off)"
+  fi
+}
+
+cmd_opencode() {
+  local alias
+  [[ -f "$MODEL_FILE" ]] || die "no model selected — run llmserve first"
+  alias="$(trim "$(tr -d '\n\r' <"$MODEL_FILE")")"
+  write_opencode_config "$alias" || die "failed to write OpenCode config"
+  is_running || warn "server is OFF"
+  if have opencode; then
+    exec opencode -m "llama.cpp/$alias"
+  fi
+}
+
+cmd_llama() {
+  local want="${1:-}" ver=""
+  local -a test_cmd=()
+  if [[ -z "$want" ]]; then
+    resolve_llama_cmd
+    echo "llama.cpp binary: ${LLAMA_CMD[*]}"
+    if [[ -f "$LLAMA_BIN_FILE" && -s "$LLAMA_BIN_FILE" ]]; then
+      echo "  source: state/llama-bin (override)"
+    else
+      echo "  source: config.env / PATH"
+    fi
+    if llama_available; then
+      ver="$("${LLAMA_CMD[@]}" --version 2>&1 | head -n 2 || true)"
+      [[ -n "$ver" ]] && printf '%s\n' "$ver" | sed 's/^/  /'
+    else
+      echo "  status: NOT FOUND"
+    fi
+    echo "Switch with: llmserve llama <path-to-llama-server>  |  llmserve llama auto"
+    return 0
+  fi
+
+  if [[ "$want" == "auto" || "$want" == "default" || "$want" == "reset" ]]; then
+    rm -f "$LLAMA_BIN_FILE" "$STATE_DIR/flags-cache.json"
+    unset LLAMA_SERVER_BIN
+    # Re-source config.env to restore default LLAMA_SERVER_BIN if any.
+    # shellcheck source=/dev/null
+    source "$ROOT/config.env"
+    resolve_llama_cmd
+    info "llama.cpp binary → ${LLAMA_CMD[*]} (auto/config.env)"
+  else
+    read -ra test_cmd <<<"$want"
+    if ! have "${test_cmd[0]}" && [[ ! -x "${test_cmd[0]}" ]]; then
+      die "not executable or not found on PATH: ${test_cmd[0]}"
+    fi
+    ver="$("${test_cmd[@]}" --version 2>&1 | head -n 1 || true)"
+    if [[ -z "$ver" ]]; then
+      die "failed to run '${test_cmd[*]} --version'"
+    fi
+    umask 077
+    printf '%s\n' "$want" | atomic_write "$LLAMA_BIN_FILE"
+    chmod 600 "$LLAMA_BIN_FILE" 2>/dev/null || true
+    rm -f "$STATE_DIR/flags-cache.json"
+    resolve_llama_cmd
+    info "llama.cpp binary → ${LLAMA_CMD[*]} ($ver)"
+  fi
+
+  if is_running; then
+    echo "Restart Required"
+  fi
+}
+
+# Full-screen TUI (Textual, in .venv). Falls back to the legacy menu.
+cmd_tui() {
+  local py="$ROOT/.venv/bin/python"
+  resolve_llama_cmd
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    die "the TUI needs an interactive terminal (scripts: llmserve on|off|status|help)"
+  fi
+  if [[ -x "$py" ]] && "$py" -c 'import textual' 2>/dev/null; then
+    exec "$py" "$ROOT/lib/tui.py"
+  fi
+  warn "Textual not installed (run ./install.sh or: python3 -m venv .venv && .venv/bin/pip install textual) — using legacy menu"
+  cmd_cli
+}
+
+main() {
+  local cmd="${1:-}"
+  if [[ -z "$cmd" ]]; then
+    cmd_tui
+    return
+  fi
+  shift || true
+  case "$cmd" in
+    on|start)       cmd_on "${1:-}" ;;
+    off|stop)       cmd_off ;;
+    status|st)      cmd_status ;;
+    models|ls)      cmd_models ;;
+    model-names)    cmd_model_names ;;
+    api)            cmd_api_slash "/api ${1-}" ;;
+    tui)            cmd_tui ;;
+    flags)          resolve_llama_cmd; LLMSERVE_ROOT="$ROOT" LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-}" python3 "$ROOT/lib/llamaflags.py" "$@" ;;
+    llama|bin)      cmd_llama "${1:-}" ;;
+    doctor|check)   cmd_doctor ;;
+    opencode|oc)    cmd_opencode ;;
+    url)            cmd_url ;;
+    mon|monitor)    cmd_monitor "${1:-}" ;;
+    com|compute)    cmd_com "${1:-}" ;;
+    voice)          cmd_voice "${1:-}" ;;
+    cli|menu|legacy) cmd_cli ;;
+    help|-h|--help) usage ;;
+    *) die "unknown command: $cmd (try: llmserve help)" ;;
+  esac
+}
+
+main "$@"

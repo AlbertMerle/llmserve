@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "llama.cpp": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "llama-server (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "see-state/api.key",
+        "timeout": false
+      },
+      "models": {
+        "qwen3-4b": {
+          "name": "qwen3-4b (local)",
+          "tools": true
+        }
+      }
+    }
+  },
+  "model": "llama.cpp/qwen3-4b"
+}

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Start the llmserve talk web UI (serves this folder on :8090 by default).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec python3 "$ROOT/lib/talk_web.py" "$@"

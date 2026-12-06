@@ -1,0 +1,23 @@
+state/
+logs/
+*.key
+.env.local
+*.gguf
+opencode.json
+opencode.json.*
+tui.json
+*.old
+.tmp.*
+.update.lock
+.update-source
+
+# Python venv & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+
+# Voice + runtime trees (re-created by ./install.sh on each machine)
+vendor/
+
+# Local LLM weights — add on the server, not on the USB stick copy
+models/*.gguf

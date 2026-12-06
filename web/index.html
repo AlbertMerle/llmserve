@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>llmserve talk</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="top">
+      <div class="top-row">
+        <h1>llmserve talk</h1>
+        <button type="button" id="settingsBtn" class="icon-btn" title="Server settings" aria-expanded="false" aria-controls="settingsPanel">⚙</button>
+      </div>
+      <div id="status" class="status" aria-live="polite">Connecting…</div>
+      <section id="settingsPanel" class="settings hidden" hidden>
+        <h2 class="settings-title">Server</h2>
+        <label class="field">
+          <span>LLM server IP or hostname</span>
+          <input type="text" id="serverHost" inputmode="url" autocomplete="off" placeholder="192.168.1.50" />
+        </label>
+        <label class="field">
+          <span>API key</span>
+          <input type="password" id="serverApiKey" autocomplete="off" placeholder="Leave blank if none" />
+        </label>
+        <div class="settings-actions">
+          <button type="button" id="closeSettingsBtn">Close</button>
+          <button type="button" id="clearSettingsBtn" class="secondary">Reset</button>
+        </div>
+        <p class="hint settings-hint">Changes save automatically. Whisper (:8081) and Piper (:8082) use the same host. Voice needs <code>llmserve voice on</code> on that machine.</p>
+      </section>
+    </header>
+    <main id="log" class="log" role="log" aria-live="polite"></main>
+    <footer class="composer">
+      <label class="speak-toggle">
+        <input type="checkbox" id="speakReplies" checked />
+        Speak replies
+      </label>
+      <div class="row">
+        <button type="button" id="micBtn" class="mic" title="Hold to talk" disabled>🎤</button>
+        <textarea id="input" rows="2" placeholder="Message the model…" autofocus></textarea>
+        <button type="button" id="sendBtn">Send</button>
+      </div>
+      <p class="hint">Voice uses Whisper + Piper on the server (not in the browser). Text chat works without voice.</p>
+    </footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
